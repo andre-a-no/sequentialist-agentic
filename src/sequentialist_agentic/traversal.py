@@ -25,10 +25,10 @@
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
-from sequential_search.core.edge import Decision, EvidenceState
+from sequential_search.core.edge import Decision, Edge, EvidenceState
 from sequential_search.core.graph import SearchGraph
 from sequential_search.policy.base import Budgets, Policy
 
@@ -64,6 +64,8 @@ class AgentTraversal:
         policy: Policy | None = None,
         max_steps: int = 32,
     ) -> None:
+        if type(max_steps) is not int or max_steps < 0:
+            raise ValueError("max_steps must be a non-negative integer")
         self._graph = graph
         self._disc = discriminator
         self._budgets = budgets
@@ -71,6 +73,8 @@ class AgentTraversal:
         self._max_steps = max_steps
         #: canonical_key -> накопитель улик (один rollup на эксперимент, no double counting)
         self._rollups: dict[str, LogLRRollup] = {}
+        # Рёбра добавляются в конец списка. У одного узла могут быть разные правила.
+        self._rejected: set[int] = set()
         self._spent = 0.0
         self._alpha_spent = 0.0
         self._history: list[dict[str, Any]] = []
@@ -90,34 +94,40 @@ class AgentTraversal:
         """Выполнить обход от корня графа.
 
         start_queries: canonical_key -> query для узлов, которым нужен план
-        (LLMSearchNode.set_query).
+        (LLMSearchNode.set_query). Лимит max_steps общий для всех рёбер
+        одного вызова run. Накопленные улики и расходы сохраняются между вызовами.
         """
         root = self._graph.root
-        edges_out = list(self._graph.out_edges(root))
+        edges_out = self._graph.out_edges(root)
         if not edges_out:
             return TraversalResult(None, "dead-end", EvidenceState(e=1.0), 0, 0.0, 0.0)
 
-        # α резервируется поровну на открытые рёбра (упрощение MVP; корректная
-        # калибровка e-values по Bonferroni/Hedged-max — отдельный модуль stats).
-        share = self._budgets.alpha_left / len(edges_out)
-
+        # При продолжении пропускаем уже закрытые рёбра без повторной оплаты.
+        active = [(i, edge) for i, edge in enumerate(edges_out) if i not in self._rejected]
+        share = self._budgets.alpha_left / len(active) if active else 0.0
         if self._policy is not None:
-            frontier = [e.target for e in edges_out]
-            ordered: list[Any] = []
-            remaining = {e.target: e for e in edges_out}
+            ordered: list[tuple[int, Edge]] = []
+            remaining: dict[str, list[tuple[int, Edge]]] = {}
+            for i, edge in active:
+                remaining.setdefault(edge.target, []).append((i, edge))
             while remaining:
                 nxt = self._policy.next_node(list(remaining), self._budgets)
                 if nxt is None:
-                    break  # остановка по бюджету — НЕ вывод о данных
-                ordered.append(remaining.pop(nxt))
-            # недоступные политикой рёбра остаются непроверенными (withdrawn)
+                    break
+                ordered.extend(remaining.pop(nxt))
             for k in remaining:
                 self._record(root, k, "withdraw", {"reason": "policy-stop"})
         else:
-            ordered = edges_out
+            ordered = active
 
         step = 0
-        for edge in ordered:
+        for edge_index, edge in ordered:
+            # Отказ на предыдущем ребре тоже мог исчерпать общий лимит.
+            if step >= self._max_steps:
+                return TraversalResult(
+                    None, "pending: step limit reached", EvidenceState(e=1.0),
+                    step, self._spent, self._alpha_spent, self.history_list(),
+                )
             target_key = edge.target
             node = self._graph.node(target_key)
 
@@ -130,12 +140,15 @@ class AgentTraversal:
                 self._record(edge.source, target_key, "withdraw", {"reason": "cost-to-go"})
                 continue
 
-            # резерв α под ребро и стоимости шага (B1 проверяет reserve сам)
-            self._budgets = self._budgets.reserve(share, next_cost)
+            # Округление при делении α может оставить последнему ребру чуть меньше доли.
+            before = self._budgets
+            edge_alpha = min(share, before.alpha_left)
+            self._budgets = before.reserve(edge_alpha, 0.0)
 
             # --- накопление улик до терминации ребра ---------------------
             decision = Decision.PENDING
-            evidence = self._rollup(target_key).evidence()
+            rollup = self._rollup(target_key)
+            evidence = rollup.evidence()
             stopped_by_resource = False
             while True:
                 if node.is_terminal():
@@ -144,47 +157,42 @@ class AgentTraversal:
                     self._record(edge.source, target_key, decision.value,
                                  {"reason": "node-terminal"}, evidence=evidence)
                     break
+                self._budgets = self._budgets.reserve(0.0, next_cost)
                 obs = node.step()
                 step += 1
                 self._spent += next_cost
-                # стоимость шага потреблена: снимаем с резерва (left не менялся)
-                self._budgets = Budgets(
-                    alpha_left=self._budgets.alpha_left,
-                    cost_left=self._budgets.cost_left,
-                    alpha_reserved=self._budgets.alpha_reserved,
-                    cost_reserved=max(0.0, self._budgets.cost_reserved - next_cost),
-                )
+                # Списываем только стоимость этого шага, сохраняя прежний резерв.
+                self._budgets = replace(self._budgets, cost_reserved=before.cost_reserved)
                 increment, meta = self._disc(obs.values, context=None)
-                evidence = self._rollup(target_key).feed(increment).evidence()
+                rollup = rollup.feed(increment)
+                self._rollups[target_key] = rollup
+                evidence = rollup.evidence()
                 decision = edge.decide(evidence)  # только Edge решает (E1)!
                 self._record(edge.source, target_key, decision.value, meta,
                              evidence=evidence, t=obs.t)
                 if decision is not Decision.PENDING:
                     break
-                # ещё один шаг? нужны бюджет и глубина
-                next_cost = node.cost()
-                if step >= self._max_steps or not self._budgets.can_afford(next_cost):
-                    # pending по исчерпанному ресурсу — НЕ вывод о данных
+                if step >= self._max_steps:
                     stopped_by_resource = True
                     break
-                self._budgets = self._budgets.reserve(0.0, next_cost)
+                next_cost = node.cost()
+                if not self._budgets.can_afford(next_cost):
+                    stopped_by_resource = True
+                    break
 
-            # --- закрытие ребра: α либо расходуется, либо возвращается ----
-            if decision is Decision.ACCEPT:
-                self._consume_alpha(share)
-                self._release_cost_reserve()
+            if decision in (Decision.ACCEPT, Decision.REJECT):
+                self._budgets = replace(self._budgets, alpha_reserved=before.alpha_reserved)
+                self._alpha_spent += edge_alpha
+                if decision is Decision.REJECT:
+                    self._rejected.add(edge_index)
+                    continue
                 return TraversalResult(
                     decision, f"answer found via {edge.label or target_key}",
                     evidence, step, self._spent, self._alpha_spent, self.history_list(),
                 )
-            if decision is Decision.REJECT:
-                self._consume_alpha(share)
-                self._release_cost_reserve()
-                continue  # след. кандидат на том же уровне (branch-and-bound)
 
-            # PENDING без решения: остановка по бюджету — НЕ reject.
-            # Возвращаем в пул α-резерв ребра и незатраченную стоимость (ADR-005/006).
-            self._budgets = self._budgets.refund(share, self._budgets.cost_reserved)
+            # PENDING: вернуть только резерв этого ребра, сохранив расходы на наблюдения.
+            self._budgets = replace(before, cost_left=self._budgets.cost_left)
             if stopped_by_resource:
                 # одно продолжение этой ветки позже (RESUME) возможно: улики
                 # сохранены в rollup, резерв возвращён — выходим в глобальный стоп
@@ -194,37 +202,15 @@ class AgentTraversal:
                 )
             continue  # terminal-узел с pending: переходим к следующему ребру
 
-        # все рёбра закрыты reject/withdraw без accept
-        any_reject = any(h.get("decision") == "reject" for h in self._history)
+        # Отказ одной ветви не закрывает остальные при нехватке ресурса.
         return TraversalResult(
-            Decision.REJECT if any_reject else None,
+            Decision.REJECT if len(self._rejected) == len(edges_out) else None,
             "no branch produced sufficient evidence",
             EvidenceState(e=1.0), step, self._spent, self._alpha_spent,
             self.history_list(),
         )
 
     # --- вспомогательное ---------------------------------------------------
-    def _consume_alpha(self, share: float) -> None:
-        """Резерв α превращается в невозвратный расход (вывод вынесен)."""
-        self._budgets = Budgets(
-            alpha_left=self._budgets.alpha_left,
-            cost_left=self._budgets.cost_left,
-            alpha_reserved=max(0.0, self._budgets.alpha_reserved - share),
-            cost_reserved=self._budgets.cost_reserved,
-        )
-        self._alpha_spent += share
-
-    def _release_cost_reserve(self) -> None:
-        """Освобождает зарезервированную, но не потреблённую стоимость шага."""
-        reserved = self._budgets.cost_reserved
-        if reserved > 0:
-            self._budgets = Budgets(
-                alpha_left=self._budgets.alpha_left,
-                cost_left=self._budgets.cost_left + reserved,
-                alpha_reserved=self._budgets.alpha_reserved,
-                cost_reserved=0.0,
-            )
-
     def _record(self, source: str, target: str, decision: str, meta: dict[str, Any],
                 *, evidence: EvidenceState | None = None, t: int = 0) -> None:
         self._history.append({

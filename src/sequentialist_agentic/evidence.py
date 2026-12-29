@@ -16,8 +16,9 @@ exp(накопленного logLR), калиброванного порогом
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, field
-from typing import Any, Callable, Mapping, Protocol, Sequence
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from typing import Any, Protocol
 
 from sequential_search.core.edge import EvidenceState
 
@@ -39,18 +40,25 @@ class LogLRRollup:
     log_lr_total: float = 0.0
     n: int = 0
 
-    def feed(self, loglr_increment: float) -> "LogLRRollup":
+    def feed(self, loglr_increment: float) -> LogLRRollup:
         if not math.isfinite(loglr_increment):
             raise ValueError(f"loglr increment must be finite, got {loglr_increment}")
         return LogLRRollup(log_lr_total=self.log_lr_total + loglr_increment, n=self.n + 1)
 
     def evidence(self) -> EvidenceState:
         """Сконвертировать накопленный logLR в e-value (валюта ребра ядра)."""
-        return EvidenceState(e=math.exp(self.log_lr_total), stat=self.log_lr_total, n=self.n)
+        try:
+            value = math.exp(self.log_lr_total)
+        except OverflowError:
+            # Логарифм остаётся доступен, даже если само отношение не помещается в float.
+            value = math.inf
+        return EvidenceState(e=value, stat=self.log_lr_total, n=self.n)
 
 
-#: Тип дискриминатора: (наблюдение, контекст) -> (loglr, метаданные оценки)
-Discriminator = Callable[[Mapping[str, Any], Any], tuple[float, dict[str, Any]]]
+class Discriminator(Protocol):
+    """Оценка наблюдения с именованным параметром контекста."""
+
+    def __call__(self, values: Mapping[str, Any], /, *, context: Any) -> tuple[float, dict[str, Any]]: ...
 
 
 def heuristic_relevance_discriminator(
