@@ -34,7 +34,7 @@ reuse the upstream algorithms instead of copying them.
 ## Upstream dependency revision
 
 The declared upstream Git pin is
-`45fbe4cdba647b59ec3fd528cad94019cece3ba9`, which includes
+`357fc5cd084aa420996cb41a708c081f78667084`, which includes
 `sequential_search.reasoning`. Installing the declared dependencies supplies the
 required API. This exact commit is published on a review branch and is not yet a
 merged upstream release. An adjacent editable checkout is an optional development

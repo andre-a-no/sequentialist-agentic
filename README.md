@@ -88,7 +88,7 @@ The application layer now includes two finite, offline baselines in `tasks.py`:
   A cited claim is not automatically true or statistically calibrated.
 
 The declared Git dependency pins sequential-search to the tested commit
-`45fbe4cdba647b59ec3fd528cad94019cece3ba9`, which includes the reasoning API.
+`357fc5cd084aa420996cb41a708c081f78667084`, which includes the reasoning API.
 This commit is available on an upstream review branch, not yet a merged release.
 Installing this checkout and its declared dependencies supports both offline demos:
 
