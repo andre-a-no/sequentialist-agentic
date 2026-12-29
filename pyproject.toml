@@ -7,7 +7,7 @@ requires-python = ">=3.11"
 dependencies = [
     # Реальное математическое ядро (PyPI name: sequential-search-core).
     # Якорь на конкретный коммит (тегов в upstream пока нет) — воспроизводимо.
-    "sequential-search-core @ git+https://github.com/andre-a-no/sequential-search.git@56ec0247314d5859eb5d9d54cc26e0f99fe83266",
+    "sequential-search-core @ git+https://github.com/andre-a-no/sequential-search.git@886671e9ac2cb431eb5aed7d680de5b59c22f80f",
     "pydantic>=2.0.0",
     "typing-extensions>=4.0.0",
 ]
